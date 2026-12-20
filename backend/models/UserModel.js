@@ -25,14 +25,31 @@ const User = {
 
   create: async (userData) => {
     const id = generateObjectId();
-    const { name, email, password, providers = "email", username = "" } = userData;
+    const {
+      name,
+      email,
+      password,
+      providers = "email",
+      username = "",
+      google_id = null,
+      profile_pic = null,
+    } = userData;
     // Note: Provide a fallback username or generate one if your registration flow doesn't ask for it initially
     const generatedUsername = username || email.split("@")[0] + Math.floor(Math.random() * 1000);
 
+    const columns = ["id", "name", "username", "email", "password", "providers", "google_id"];
+    const values = [id, name, generatedUsername, email, password, providers, google_id];
+
+    // Omit profile_pic when absent so MySQL applies the column DEFAULT avatar
+    if (profile_pic) {
+      columns.push("profile_pic");
+      values.push(profile_pic);
+    }
+
+    const placeholders = columns.map(() => "?").join(", ");
     await pool.query(
-      `INSERT INTO users (id, name, username, email, password, providers) 
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [id, name, generatedUsername, email, password, providers]
+      `INSERT INTO users (${columns.join(", ")}) VALUES (${placeholders})`,
+      values
     );
     return id;
   },
@@ -184,6 +201,13 @@ const User = {
       [userId]
     );
     return rows;
+  },
+
+  cleanupExpiredSessions: async () => {
+    const [result] = await pool.query(
+      "DELETE FROM refresh_tokens WHERE created_at < NOW() - INTERVAL 7 DAY"
+    );
+    return result.affectedRows || 0;
   }
 };
 

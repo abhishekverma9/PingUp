@@ -89,6 +89,14 @@ const Message = {
     await pool.query(`UPDATE messages SET status = 'seen' WHERE id IN (${placeholders})`, messageIds);
   },
 
+  findById: async (messageId) => {
+    const [rows] = await pool.query(
+      "SELECT id, chat_id, sender_id FROM messages WHERE id = ?",
+      [messageId]
+    );
+    return rows[0] || null;
+  },
+
   delete: async (messageId) => {
     const [rows] = await pool.query("SELECT chat_id, sender_id FROM messages WHERE id = ?", [messageId]);
     if(!rows[0]) return null;

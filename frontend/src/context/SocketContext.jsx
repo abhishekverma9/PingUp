@@ -1,23 +1,30 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useContext, useEffect, useRef, useState } from "react";
 import { io } from "socket.io-client";
 import { AuthContext } from "./AuthContext";
 
 export const SocketContext = createContext();
 
 const SocketContextProvider = ({ children }) => {
-    const { profileData, backendUrl } = useContext(AuthContext);
+    const { profileData, backendUrl, token } = useContext(AuthContext);
     const [socket, setSocket] = useState(null);
     const [onlineUsers, setOnlineUsers] = useState([]);
     const [typingUsers, setTypingUsers] = useState({});
     const [incomingCall, setIncomingCall] = useState(null);
     const [outgoingCall, setOutgoingCall] = useState(null);
     const user = profileData;
+    const tokenRef = useRef(token);
 
     useEffect(() => {
-        if (user?.userId) {
+        tokenRef.current = token;
+    }, [token]);
+
+    const isAuthenticated = Boolean(user?.userId && token);
+
+    useEffect(() => {
+        if (isAuthenticated) {
             const newSocket = io(backendUrl, {
-                query: { userId: user.userId },
-            }); 
+                auth: (cb) => cb({ token: tokenRef.current }),
+            });
             setSocket(newSocket);
 
             // ===========================
@@ -26,10 +33,19 @@ const SocketContextProvider = ({ children }) => {
             newSocket.on("getOnlineUsers", (users) => setOnlineUsers(users)); 
             newSocket.on("receiveMessage", (message) => console.log("💬 New message:", message));
             
-            newSocket.on("userTyping", ({ chatId, userId, isTyping }) => {
+            newSocket.on("userTyping", ({ chatId, senderId, userId: legacyUserId, isTyping }) => {
+                const typerId = senderId || legacyUserId;
+                if (!chatId || !typerId) return;
                 setTypingUsers((prev) => ({
                     ...prev,
-                    [chatId]: isTyping ? userId : null,
+                    [chatId]: isTyping === false ? null : typerId,
+                }));
+            });
+            newSocket.on("userStoppedTyping", ({ chatId }) => {
+                if (!chatId) return;
+                setTypingUsers((prev) => ({
+                    ...prev,
+                    [chatId]: null,
                 }));
             }); 
             newSocket.on("messageDelivered", ({ messageId }) => console.log("📬 Message delivered:", messageId));
@@ -54,22 +70,25 @@ const SocketContextProvider = ({ children }) => {
             // Cleanup
             return () => newSocket.disconnect();
         } else {
-            if (socket) {
-                socket.disconnect();
-                setSocket(null);
-                setOnlineUsers([]);
-                setTypingUsers({});
-                setIncomingCall(null);
-                setOutgoingCall(null);
-            }
+            setSocket((prev) => {
+                prev?.disconnect();
+                return null;
+            });
+            setOnlineUsers([]);
+            setTypingUsers({});
+            setIncomingCall(null);
+            setOutgoingCall(null);
         }
-    }, [user, backendUrl]);
+    }, [isAuthenticated, user?.userId, backendUrl]);
 
     // ===========================
     // ✍️ Helper functions
     // ===========================
     const sendMessage = (receiverId, message) => socket?.emit("sendMessage", { receiverId, message });
-    const emitTyping = (chatId, isTyping) => socket?.emit("typing", { chatId, userId: user.userId, isTyping });
+    const emitTyping = (chatId, isTyping = true) => {
+        if (!user?.userId || !chatId) return;
+        socket?.emit(isTyping ? "typing" : "stopTyping", { chatId, senderId: user.userId });
+    };
     const markAsDelivered = (messageId) => socket?.emit("messageDelivered", { messageId });
     const markAsSeen = (chatId, messageIds) => socket?.emit("messageSeen", { chatId, messageIds, userId: user.userId });
 

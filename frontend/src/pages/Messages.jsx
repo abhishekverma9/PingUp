@@ -198,6 +198,7 @@ const MessagesPage = () => {
     };
   }, [socket, selectedChat?._id, user.userId]);
   useEffect(() => {
+    setIsTyping(false);
     if (!socket || !selectedChat) return;
 
     const handleUserTyping = ({ chatId, senderId }) => {
@@ -218,8 +219,13 @@ const MessagesPage = () => {
     return () => {
       socket.off("userTyping", handleUserTyping);
       socket.off("userStoppedTyping", handleUserStoppedTyping);
+      if (typingTimeoutRef.current) {
+        clearTimeout(typingTimeoutRef.current);
+        typingTimeoutRef.current = null;
+      }
+      socket.emit("stopTyping", { chatId: selectedChat._id, senderId: user.userId });
     };
-  }, [socket, selectedChat]);
+  }, [socket, selectedChat, user.userId]);
 
   const handleResize = () => setIsMobile(window.innerWidth < 768);
   useEffect(() => {
@@ -255,6 +261,11 @@ const MessagesPage = () => {
       }
       const { data } = await api.post(`/api/message/send`, formData);
       if (data.success) {
+        if (typingTimeoutRef.current) {
+          clearTimeout(typingTimeoutRef.current);
+          typingTimeoutRef.current = null;
+        }
+        socket?.emit("stopTyping", { chatId: selectedChat._id, senderId: user.userId });
         const newMsg = { ...data.message, status: "sent" };
         setMessages((prev) => [...prev, newMsg]);
         setMessageText("");

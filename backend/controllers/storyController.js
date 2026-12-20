@@ -3,9 +3,11 @@ import Story from "../models/StoryModel.js";
 import User from "../models/UserModel.js";
 import { v2 as cloudinary } from "cloudinary";
 import catchAsync from "../utils/catchAsync.js";
+import { cleanupUploadedFiles } from "../middleware/multer.js";
 
 // ✅ Create a new story
 const createStory = catchAsync(async (req, res, next) => {
+  try {
     const { userId } = req; 
     
     const caption = req.body.caption ? JSON.parse(req.body.caption) : null;
@@ -81,6 +83,9 @@ const createStory = catchAsync(async (req, res, next) => {
     }
 
     res.json({ success: true, message: "Story created successfully 🎉", storyId: newStoryId });
+  } finally {
+    await cleanupUploadedFiles(req);
+  }
 });
 
 // ✅ Delete a story (by owner)

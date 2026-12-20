@@ -3,11 +3,32 @@ import Message from "../models/MessageModel.js";
 import { io } from "../server.js";
 import { v2 as cloudinary } from "cloudinary";
 import catchAsync from "../utils/catchAsync.js";
+import { cleanupUploadedFiles } from "../middleware/multer.js";
+
+/**
+ * Ensures the chat exists and the authenticated user is one of its participants.
+ */
+const getAuthorizedChat = async (chatId, userId, res) => {
+    const chat = await Chat.findById(chatId);
+    if (!chat) {
+        res.status(404).json({ success: false, message: "Chat not found" });
+        return null;
+    }
+    if (chat.user1 !== userId && chat.user2 !== userId) {
+        res.status(403).json({ success: false, message: "Unauthorized" });
+        return null;
+    }
+    return chat;
+};
 
 const sendMessage = catchAsync(async (req, res, next) => {
+    try {
         const { chatId, content, mediaType } = req.body;
         const { userId } = req;
         const senderId = userId;
+
+        const chat = await getAuthorizedChat(chatId, userId, res);
+        if (!chat) return;
 
         // ✅ Get file from multer
         let mediaUrl = "";
@@ -18,9 +39,6 @@ const sendMessage = catchAsync(async (req, res, next) => {
             });
             mediaUrl = upload.secure_url;
         }
-
-        const chat = await Chat.findById(chatId);
-        if (!chat) return res.json({ success: false, message: "Chat not found" });
 
         // 1. Create message
         const messageId = await Message.create({
@@ -47,10 +65,18 @@ const sendMessage = catchAsync(async (req, res, next) => {
         io.to(senderId).emit("messageDelivered", { messageId: populatedMsg._id });
 
         res.json({ success: true, message: populatedMsg });
+    } finally {
+        await cleanupUploadedFiles(req);
+    }
 });
 
 const getMessages = catchAsync(async (req, res, next) => {
         const { chatId } = req.params;
+        const { userId } = req;
+
+        const chat = await getAuthorizedChat(chatId, userId, res);
+        if (!chat) return;
+
         const limit = Number(req.query.limit) || 20;
         const page = Number(req.query.page) || 1;
         const offset = (page - 1) * limit;
@@ -62,14 +88,21 @@ const getMessages = catchAsync(async (req, res, next) => {
 });
 
 const getAllMsgByAuser = catchAsync(async (req, res, next) => {
-        const { userId } = req.params;
-        const chats = await Chat.getUserChats(userId);
+        const { userId: paramUserId } = req.params;
+        if (paramUserId !== req.userId) {
+            return res.status(403).json({ success: false, message: "Unauthorized" });
+        }
+
+        const chats = await Chat.getUserChats(req.userId);
         res.json({ success: true, chats });
 });
 
 const markAsRead = catchAsync(async (req, res, next) => {
         const { chatId } = req.body;
         const { userId } = req;
+
+        const chat = await getAuthorizedChat(chatId, userId, res);
+        if (!chat) return;
 
         // Find unread messages
         const messageIds = await Message.getUnreadMessageIds(chatId, userId);
@@ -81,38 +114,51 @@ const markAsRead = catchAsync(async (req, res, next) => {
         // Update them as seen
         await Message.markAsRead(messageIds, userId);
         
-        const chat = await Chat.findById(chatId);
-        if (chat) {
-            const receiverId = chat.user1 === userId ? chat.user2 : chat.user1;
-            io.to(receiverId).emit("messagesSeen", { chatId, messageIds, userId });
-        }
+        const receiverId = chat.user1 === userId ? chat.user2 : chat.user1;
+        io.to(receiverId).emit("messagesSeen", { chatId, messageIds, userId });
 
         res.json({ success: true, message: "Messages marked as read", messageIds });
 });
 
 const deleteMessage = catchAsync(async (req, res, next) => {
-        const { messageId, userId } = req.body;
-        
-        const deletedMsgData = await Message.delete(messageId);
-        
-        if (!deletedMsgData) {
+        const { messageId } = req.body;
+        const { userId } = req;
+
+        if (!messageId) {
+            return res.status(400).json({ success: false, message: "Message ID is required" });
+        }
+
+        // Verify existence and ownership BEFORE deleting
+        const existingMessage = await Message.findById(messageId);
+        if (!existingMessage) {
             return res.status(404).json({ success: false, message: "Message not found" });
         }
-        
-        if (deletedMsgData.sender_id !== userId) {
+
+        if (existingMessage.sender_id !== userId) {
             return res.status(403).json({ success: false, message: "Unauthorized" });
         }
 
-        io.to(deletedMsgData.chat_id).emit("messageDeleted", { messageId });
+        await Message.delete(messageId);
+
+        io.to(existingMessage.chat_id).emit("messageDeleted", { messageId });
         res.json({ success: true, message: "Message deleted" });
 });
 
 const typingIndicator = (socket, io) => {
-    socket.on("typing", ({ chatId, senderId }) => {
-        socket.to(chatId).emit("userTyping", { chatId, senderId });
+    socket.on("typing", ({ chatId, senderId, userId, isTyping = true } = {}) => {
+        const activeSenderId = socket.userId || senderId || userId;
+        if (!chatId || !activeSenderId) return;
+
+        if (isTyping === false) {
+            socket.to(chatId).emit("userStoppedTyping", { chatId, senderId: activeSenderId });
+        } else {
+            socket.to(chatId).emit("userTyping", { chatId, senderId: activeSenderId });
+        }
     });
-    socket.on("stopTyping", ({ chatId, senderId }) => {
-        socket.to(chatId).emit("userStoppedTyping", { chatId, senderId });
+    socket.on("stopTyping", ({ chatId, senderId, userId } = {}) => {
+        const activeSenderId = socket.userId || senderId || userId;
+        if (!chatId || !activeSenderId) return;
+        socket.to(chatId).emit("userStoppedTyping", { chatId, senderId: activeSenderId });
     });
 };
 

@@ -3,8 +3,11 @@ import Post from "../models/PostModel.js";
 import User from "../models/UserModel.js";
 import { v2 as cloudinary } from "cloudinary";
 import catchAsync from "../utils/catchAsync.js";
+import { cleanupUploadedFiles } from "../middleware/multer.js";
+import { extractCloudinaryPublicId } from "../config/utils.js";
 
 const createPost = catchAsync(async (req, res, next) => {
+  try {
     const { userId } = req;
     const { caption } = req.body;
 
@@ -43,6 +46,9 @@ const createPost = catchAsync(async (req, res, next) => {
     }
 
     res.json({ success: true, message: "Post created successfully", post: newPost });
+  } finally {
+    await cleanupUploadedFiles(req);
+  }
 });
 const getSinglePost = catchAsync(async (req, res, next) => {
     const { postId } = req.params;
@@ -128,6 +134,21 @@ const deletePost = catchAsync(async (req, res, next) => {
       return res.json({ success: false, message: "Not Allowed" });
     }
 
+    if (post.media_url) {
+      const publicId = extractCloudinaryPublicId(post.media_url);
+      if (publicId) {
+        try {
+          const resourceType =
+            post.media_type === "video" || post.media_url.includes("/video/upload/")
+              ? "video"
+              : "image";
+          await cloudinary.uploader.destroy(publicId, { resource_type: resourceType });
+        } catch (cloudErr) {
+          console.warn(`⚠️ Failed to delete Cloudinary post media (${publicId}):`, cloudErr.message);
+        }
+      }
+    }
+
     await Post.delete(postId);
 
     res.json({ success: true, message: "Post deleted successfully" });
@@ -156,10 +177,10 @@ const likePost = catchAsync(async (req, res, next) => {
     const post = await Post.findById(postId);
     if (!post) return res.status(404).json({ success: false, message: "Post not found" });
 
-    const isLikedNow = await Post.toggleLike(postId, userId);
+    const { isLikedNow, likesCount } = await Post.toggleLike(postId, userId);
 
     if (!isLikedNow) {
-      return res.json({ success: true, message: "Post unliked" });
+      return res.json({ success: true, message: "Post unliked", likesCount });
     } else {
       // 👇 BULLETPROOF RECIPIENT ID EXTRACTION
       let recipientId = post.user_id || post.user;
@@ -181,7 +202,7 @@ const likePost = catchAsync(async (req, res, next) => {
         );
       }
 
-      return res.json({ success: true, message: "Post liked" });
+      return res.json({ success: true, message: "Post liked", likesCount });
     }
 });
 

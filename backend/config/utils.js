@@ -1,4 +1,5 @@
 import Story from "../models/StoryModel.js";
+import User from "../models/UserModel.js";
 import geoip from 'geoip-lite';
 import {UAParser} from 'ua-parser-js';
 import { v2 as cloudinary } from "cloudinary";
@@ -39,6 +40,20 @@ export const cleanupExpiredStories = async () => {
   }
 };
 
+/**
+ * Remove refresh tokens older than 7 days (expired JWT refresh sessions).
+ */
+export const cleanupExpiredSessions = async () => {
+  try {
+    const deletedCount = await User.cleanupExpiredSessions();
+    if (deletedCount > 0) {
+      console.log(`🧹 Cleaned up ${deletedCount} expired refresh session(s).`);
+    }
+  } catch (err) {
+    console.error("❌ Error during session cleanup:", err.message);
+  }
+};
+
 const getDeviceNameFromUA = (userAgentString) => {
   if (!userAgentString || userAgentString === "unknown") return "Unknown Device";
 
@@ -76,4 +91,37 @@ const getLocationLabel = (ip = "") => {
   } 
   return "Unknown location";
 }; 
-export { getDeviceNameFromUA, getLocationLabel };
+
+/**
+ * Extracts the Cloudinary public_id (including folder path) from a Cloudinary upload URL.
+ */
+const extractCloudinaryPublicId = (mediaUrl) => {
+  if (!mediaUrl || typeof mediaUrl !== "string") return null;
+
+  try {
+    const parsed = new URL(mediaUrl);
+    if (!parsed.hostname.endsWith("cloudinary.com")) return null;
+
+    const uploadMarker = "/upload/";
+    const markerIdx = parsed.pathname.indexOf(uploadMarker);
+    if (markerIdx === -1) return null;
+
+    const rest = decodeURIComponent(parsed.pathname.slice(markerIdx + uploadMarker.length));
+    const segments = rest.split("/").filter(Boolean);
+    if (!segments.length) return null;
+
+    // Skip optional transformation/version segments before the asset path
+    const versionIdx = segments.findIndex((seg) => /^v\d+$/.test(seg));
+    const publicIdSegments = versionIdx !== -1 ? segments.slice(versionIdx + 1) : segments;
+    if (!publicIdSegments.length) return null;
+
+    const lastIdx = publicIdSegments.length - 1;
+    publicIdSegments[lastIdx] = publicIdSegments[lastIdx].replace(/\.[^/.]+$/, "");
+    const publicId = publicIdSegments.join("/");
+    return publicId || null;
+  } catch {
+    return null;
+  }
+};
+
+export { getDeviceNameFromUA, getLocationLabel, extractCloudinaryPublicId };

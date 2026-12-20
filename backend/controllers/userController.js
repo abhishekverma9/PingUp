@@ -8,6 +8,7 @@ import { getDeviceNameFromUA, getLocationLabel } from "../config/utils.js";
 import catchAsync from "../utils/catchAsync.js";
 import crypto from 'crypto';
 import { OAuth2Client } from 'google-auth-library';
+import { cleanupUploadedFiles } from "../middleware/multer.js";
 
 const client = new OAuth2Client(process.env.GOOGLE_CLIENT_ID);
 
@@ -41,6 +42,7 @@ const googleLogin = catchAsync(async (req, res, next) => {
         username,
         password: "",
         providers: "google",
+        google_id: googleId,
         profile_pic: picture
       });
       user = { id: newUserId };
@@ -206,46 +208,50 @@ const getFriendProfileData = catchAsync(async (req, res, next) => {
 });
 
 const updateProfileData = catchAsync(async (req, res, next) => {
-  const { userId } = req;
-  let { name, username, bio, location } = req.body;
-  const user = await User.findById(userId);
-  if (!user) return res.json({ success: false, message: "User not found" });
+  try {
+    const { userId } = req;
+    let { name, username, bio, location } = req.body;
+    const user = await User.findById(userId);
+    if (!user) return res.json({ success: false, message: "User not found" });
 
-  if (username && username.trim()) {
-    const usernameTrimmed = username.trim();
-    const usernameRegex = /^[a-zA-Z0-9_]{3,20}$/;
+    if (username && username.trim()) {
+      const usernameTrimmed = username.trim();
+      const usernameRegex = /^[a-zA-Z0-9_]{3,20}$/;
 
-    if (!usernameRegex.test(usernameTrimmed)) {
-      return res.json({
-        success: false,
-        message: "Username must be 3-20 characters long and contain only letters, numbers, or underscores",
-      });
+      if (!usernameRegex.test(usernameTrimmed)) {
+        return res.json({
+          success: false,
+          message: "Username must be 3-20 characters long and contain only letters, numbers, or underscores",
+        });
+      }
+
+      const existingUser = await User.findByUsername(usernameTrimmed, userId);
+      if (existingUser) {
+        return res.json({ success: false, message: "Username already taken" });
+      }
+      username = usernameTrimmed;
+    } else {
+      username = user.username;
     }
 
-    const existingUser = await User.findByUsername(usernameTrimmed, userId);
-    if (existingUser) {
-      return res.json({ success: false, message: "Username already taken" });
+    let profilePic = user.profile_pic;
+    let coverPic = user.cover_pic;
+
+    if (req.files?.profile?.[0]) {
+      const uploadRes = await cloudinary.uploader.upload(req.files.profile[0].path, { folder: "profile_pics" });
+      profilePic = uploadRes.secure_url;
     }
-    username = usernameTrimmed;
-  } else {
-    username = user.username;
+    if (req.files?.cover?.[0]) {
+      const uploadRes = await cloudinary.uploader.upload(req.files.cover[0].path, { folder: "cover_pics" });
+      coverPic = uploadRes.secure_url;
+    }
+
+    await User.updateProfile(userId, { name, username, bio, location, profile_pic: profilePic, cover_pic: coverPic });
+
+    res.json({ success: true, message: "Profile updated successfully" });
+  } finally {
+    await cleanupUploadedFiles(req);
   }
-
-  let profilePic = user.profile_pic;
-  let coverPic = user.cover_pic;
-
-  if (req.files?.profile?.[0]) {
-    const uploadRes = await cloudinary.uploader.upload(req.files.profile[0].path, { folder: "profile_pics" });
-    profilePic = uploadRes.secure_url;
-  }
-  if (req.files?.cover?.[0]) {
-    const uploadRes = await cloudinary.uploader.upload(req.files.cover[0].path, { folder: "cover_pics" });
-    coverPic = uploadRes.secure_url;
-  }
-
-  await User.updateProfile(userId, { name, username, bio, location, profile_pic: profilePic, cover_pic: coverPic });
-
-  res.json({ success: true, message: "Profile updated successfully" });
 });
 
 const allUsers = catchAsync(async (req, res, next) => {

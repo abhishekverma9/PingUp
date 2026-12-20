@@ -7,15 +7,16 @@ import cors from "cors";
 import http from "http";
 import { Server } from "socket.io";
 import cookieParser from "cookie-parser";
+import jwt from "jsonwebtoken";
 
 import userRouter from "./routes/userRoutes.js";
 import postRouter from "./routes/postRoutes.js";
 import connRouter from "./routes/connectionRoutes.js";
 import storyRouter from "./routes/storyRoutes.js";
 
-import { connectDB } from "./config/db.js";
+import { pool, connectDB } from "./config/db.js";
 import connectCloudinary from "./config/cloudinary.js";
-import { cleanupExpiredStories } from "./config/utils.js";
+import { cleanupExpiredStories, cleanupExpiredSessions } from "./config/utils.js";
 import messageRouter from "./routes/messageRoutes.js";
 import { typingIndicator } from "./controllers/chatController.js";
 import commentRouter from "./routes/commentRoutes.js";
@@ -30,6 +31,7 @@ import globalErrorHandler from "./middleware/errorMiddleware.js";
 // 🚀 App & Server Setup
 // ========================
 const app = express();
+app.set("trust proxy", 1);
 const port = process.env.PORT || 3000;
 
 // Wrap express in an HTTP server (required for Socket.IO)
@@ -50,8 +52,26 @@ export const io = new Server(server, {
 // ========================
 export const onlineUsers = {};
 
+io.use((socket, next) => {
+  const authHeader = socket.handshake.headers?.authorization;
+  const headerToken = authHeader?.startsWith("Bearer ") ? authHeader.split(" ")[1] : null;
+  const token = socket.handshake.auth?.token || headerToken;
+
+  if (!token) {
+    return next(new Error("Authentication error: No token provided"));
+  }
+
+  try {
+    const decoded = jwt.verify(token, process.env.JWT_ACCESS_SECRET);
+    socket.userId = decoded.id;
+    next();
+  } catch (err) {
+    return next(new Error("Authentication error: Invalid or expired token"));
+  }
+});
+
 io.on("connection", (socket) => {
-  const userId = socket.handshake.query.userId;
+  const userId = socket.userId;
   console.log("🟢 User connected:", userId);
   
   if (userId) {
@@ -62,9 +82,15 @@ io.on("connection", (socket) => {
 
   io.emit("getOnlineUsers", Object.keys(onlineUsers));
 
-  socket.on("joinChat", (chatId) => {
-    socket.join(chatId);
-    console.log(`📥 User ${userId} joined chat room ${chatId}`);
+  socket.on("joinChat", async (chatId) => {
+    try {
+      const chat = await Chat.findById(chatId);
+      if (!chat || (chat.user1 !== userId && chat.user2 !== userId)) return;
+      socket.join(chatId);
+      console.log(`📥 User ${userId} joined chat room ${chatId}`);
+    } catch (err) {
+      console.error("Error joining chat room:", err);
+    }
   });
   
   typingIndicator(socket, io);
@@ -78,41 +104,37 @@ io.on("connection", (socket) => {
   });
 
   // ✅ UPDATED: Message delivered
-  socket.on("messageDelivered", async ({ messageId, chatId, userId }) => {
+  socket.on("messageDelivered", async ({ messageId, chatId }) => {
     try {
+      const chat = await Chat.findById(chatId);
+      if (!chat || (chat.user1 !== userId && chat.user2 !== userId)) return;
+
       // Use our new MySQL method
       await Message.updateStatus(messageId, "delivered");
-      
-      const chat = await Chat.findById(chatId);
-      if (chat) {
-        // Since IDs are now native strings, use standard '===' instead of '.equals()'
-        const receiverId = chat.user1 === userId ? chat.user2 : chat.user1;
-        
-        onlineUsers[receiverId]?.forEach(sockId => {
-          io.to(sockId).emit("messageDelivered", { chatId, messageId });
-        });
-      }
+
+      const receiverId = chat.user1 === userId ? chat.user2 : chat.user1;
+      onlineUsers[receiverId]?.forEach(sockId => {
+        io.to(sockId).emit("messageDelivered", { chatId, messageId });
+      });
     } catch (err) {
       console.error("Error marking message as delivered:", err);
     }
   });
 
   // ✅ UPDATED: Message seen
-  socket.on("messageSeen", async ({ chatId, messageIds, userId }) => {
+  socket.on("messageSeen", async ({ chatId, messageIds }) => {
     try {
+      const chat = await Chat.findById(chatId);
+      if (!chat || (chat.user1 !== userId && chat.user2 !== userId)) return;
+
       // Use our new MySQL method to handle the read_by junction table and status
       await Message.markAsRead(messageIds, userId);
-      
-      const chat = await Chat.findById(chatId);
-      if (chat) {
-        // String comparison instead of .equals()
-        const receiverId = chat.user1 === userId ? chat.user2 : chat.user1;
-        
-        const receiverSockets = onlineUsers[receiverId] || [];
-        receiverSockets.forEach(sockId => {
-          io.to(sockId).emit("messagesSeen", { chatId, messageIds, userId });
-        });
-      }
+
+      const receiverId = chat.user1 === userId ? chat.user2 : chat.user1;
+      const receiverSockets = onlineUsers[receiverId] || [];
+      receiverSockets.forEach(sockId => {
+        io.to(sockId).emit("messagesSeen", { chatId, messageIds, userId });
+      });
     } catch (err) {
       console.error("Error marking messages as seen:", err);
     }
@@ -120,10 +142,10 @@ io.on("connection", (socket) => {
   // ========================
   // 🎤 Audio / Video Call
   // ========================
-  socket.on("callUser", ({ userToCall, signalData, from, callType }) => {
+  socket.on("callUser", ({ userToCall, signalData, callType }) => {
     const targetSockets = onlineUsers[userToCall] || [];
     targetSockets.forEach(sockId => {
-      io.to(sockId).emit("incomingCall", { signalData, from, callType });
+      io.to(sockId).emit("incomingCall", { signalData, from: userId, callType });
     });
   });
 
@@ -183,6 +205,15 @@ connectCloudinary();
 app.get("/", (req, res) => {
   res.send("✅ Server is running smoothly!");
 });
+app.get("/api/health", async (req, res) => {
+  try {
+    await pool.query("SELECT 1");
+    res.status(200).json({ status: "ok", db: "connected" });
+  } catch (err) {
+    console.error("❌ Health check DB error:", err.message);
+    res.status(503).json({ status: "error", db: "disconnected" });
+  }
+});
 app.use("/api/user", userRouter);
 app.use("/api/post", postRouter);
 app.use("/api/conn", connRouter);
@@ -200,7 +231,9 @@ app.use(globalErrorHandler);
 // ========================
 // 🕒 Background Tasks
 // ========================
-setInterval(cleanupExpiredStories, 60 * 1000); 
+setInterval(cleanupExpiredStories, 60 * 1000);
+cleanupExpiredSessions();
+setInterval(cleanupExpiredSessions, 60 * 60 * 1000);
 
 // ========================
 // 🚀 Start Server

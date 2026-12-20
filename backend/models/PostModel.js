@@ -40,7 +40,7 @@ const Post = {
 
   findById: async (postId) => {
     const [rows] = await pool.query(
-      "SELECT id, user_id as user FROM posts WHERE id = ?",
+      "SELECT id, user_id AS user, media_url, media_type FROM posts WHERE id = ?",
       [postId]
     );
     return rows[0] || null;
